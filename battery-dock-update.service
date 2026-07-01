@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Update battery charging profile based on dock state
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/battery-profile auto-apply

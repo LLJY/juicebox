@@ -1,0 +1,195 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# battery-profile - Manage battery charging profile based on dock state
+#
+# Usage:
+#   battery-profile auto-apply    Apply profile based on dock detection (called by udev/systemd)
+#   battery-profile set <profile> Manual override (high_capacity|balanced|stationary)
+#   battery-profile auto          Clear manual override, return to auto-detection
+#   battery-profile status        Show current state
+#
+# Detection logic (when no manual override):
+#   1. USB dock detected (VIA Labs 2109:0822) → stationary (80%)
+#   2. AC power + 2+ displays connected       → stationary (80%)
+#   3. Otherwise                               → high_capacity (100%)
+
+PROFILE_SYSFS="/sys/devices/platform/tuxedo_keyboard/charging_profile/charging_profile"
+OVERRIDE_FILE="/run/battery-profile-override"
+DOCK_USB_VID="2109"
+DOCK_USB_PID="0822"
+LOGIDENT="battery-profile"
+
+# Profiles: high_capacity (100%), balanced (~90%), stationary (~80%)
+DOCKED_PROFILE="stationary"
+MOBILE_PROFILE="high_capacity"
+
+log() {
+    logger -t "$LOGIDENT" "$1"
+}
+
+notify() {
+    # Send desktop notification if possible (runs as root from udev, so try as user)
+    local user
+    user=$(logname 2>/dev/null || echo "")
+    if [[ -n "$user" ]]; then
+        local uid
+        uid=$(id -u "$user" 2>/dev/null)
+        if [[ -n "$uid" ]] && [[ -d "/run/user/$uid" ]]; then
+            sudo -u "$user" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+                notify-send -a "Battery Profile" -i battery "$1" "$2" 2>/dev/null
+        fi
+    fi
+}
+
+is_dock_usb_present() {
+    lsusb -d "${DOCK_USB_VID}:${DOCK_USB_PID}" >/dev/null 2>&1
+}
+
+is_on_ac() {
+    local status
+    status=$(cat /sys/class/power_supply/BAT0/status 2>/dev/null)
+    [[ "$status" == "Charging" || "$status" == "Full" || "$status" == "Not charging" ]]
+}
+
+get_display_count() {
+    # Count connected displays via DRM (works without user session)
+    local count=0
+    for connector in /sys/class/drm/card*-*/status; do
+        if [[ -f "$connector" ]] && grep -q "^connected$" "$connector" 2>/dev/null; then
+            ((count++))
+        fi
+    done
+    echo "$count"
+}
+
+get_current_profile() {
+    cat "$PROFILE_SYSFS" 2>/dev/null || echo "unknown"
+}
+
+set_profile() {
+    local profile="$1"
+    local reason="$2"
+    local current
+    current=$(get_current_profile)
+
+    if [[ "$current" == "$profile" ]]; then
+        log "Profile already '$profile' ($reason) - no change"
+        return 0
+    fi
+
+    if [[ ! -f "$PROFILE_SYSFS" ]]; then
+        log "ERROR: sysfs path not found. Is tuxedo_keyboard loaded?"
+        return 1
+    fi
+
+    echo "$profile" > "$PROFILE_SYSFS"
+    log "Profile changed: '$current' -> '$profile' ($reason)"
+    notify "Charging: $profile" "$reason"
+}
+
+cmd_auto_apply() {
+    # Check for manual override (sticky until cleared)
+    if [[ -f "$OVERRIDE_FILE" ]]; then
+        local override
+        override=$(cat "$OVERRIDE_FILE")
+        set_profile "$override" "manual override"
+        return
+    fi
+
+    # Auto-detect: USB dock first, then AC + multi-monitor fallback
+    if is_dock_usb_present; then
+        set_profile "$DOCKED_PROFILE" "dock USB detected"
+    elif is_on_ac && [[ $(get_display_count) -ge 2 ]]; then
+        set_profile "$DOCKED_PROFILE" "AC power + multiple displays"
+    else
+        set_profile "$MOBILE_PROFILE" "mobile/undocked"
+    fi
+}
+
+cmd_set() {
+    local profile="$1"
+    case "$profile" in
+        high_capacity|balanced|stationary)
+            echo "$profile" > "$OVERRIDE_FILE"
+            set_profile "$profile" "manual override set"
+            echo "Override set to '$profile'. Use 'battery-profile auto' to clear."
+            ;;
+        *)
+            echo "Invalid profile: $profile"
+            echo "Valid profiles: high_capacity, balanced, stationary"
+            return 1
+            ;;
+    esac
+}
+
+cmd_auto() {
+    rm -f "$OVERRIDE_FILE"
+    log "Manual override cleared, returning to auto-detection"
+    echo "Override cleared. Returning to auto-detection."
+    cmd_auto_apply
+}
+
+cmd_status() {
+    local current override dock ac displays
+
+    current=$(get_current_profile)
+    dock=$(is_dock_usb_present && echo "yes" || echo "no")
+    ac=$(is_on_ac && echo "yes" || echo "no")
+    displays=$(get_display_count)
+
+    echo "Battery Charging Profile"
+    echo "========================"
+    echo "Current profile:  $current"
+
+    if [[ -f "$OVERRIDE_FILE" ]]; then
+        override=$(cat "$OVERRIDE_FILE")
+        echo "Manual override:  $override"
+    else
+        echo "Manual override:  none (auto-detect active)"
+    fi
+
+    echo ""
+    echo "Detection State"
+    echo "---------------"
+    echo "Dock USB present: $dock"
+    echo "On AC power:      $ac"
+    echo "Displays:         $displays"
+    echo ""
+
+    if [[ -f "$OVERRIDE_FILE" ]]; then
+        echo "-> Override active. Run 'battery-profile auto' to return to auto."
+    elif [[ "$dock" == "yes" ]]; then
+        echo "-> Docked (USB hub detected)"
+    elif [[ "$ac" == "yes" && "$displays" -ge 2 ]]; then
+        echo "-> Docked (AC + multi-monitor fallback)"
+    else
+        echo "-> Mobile/undocked"
+    fi
+}
+
+# Main
+case "${1:-}" in
+    auto-apply)
+        cmd_auto_apply
+        ;;
+    set)
+        cmd_set "${2:-}"
+        ;;
+    auto)
+        cmd_auto
+        ;;
+    status)
+        cmd_status
+        ;;
+    *)
+        echo "Usage: battery-profile {auto-apply|set <profile>|auto|status}"
+        echo ""
+        echo "Commands:"
+        echo "  auto-apply    Auto-detect dock state and apply profile"
+        echo "  set <profile> Set manual override (high_capacity|balanced|stationary)"
+        echo "  auto          Clear override, return to auto-detection"
+        echo "  status        Show current state and detection info"
+        exit 1
+        ;;
+esac
